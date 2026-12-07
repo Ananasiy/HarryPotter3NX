@@ -42,10 +42,43 @@ static int g_fails;
 #define CANVAS_SIZEY 0x68u
 
 // ---------------------------------------------------------------- Engine.dll mocks
+#ifdef SNX_PIN
+// В сборке с SNX_PIN (linux-arm64 / Switch) оверрайды вызывают ovr_orig_* через rt_pin_enter (runtime/rt.c),
+// который грузит w19..w26 из CPU *c перед вызовом и записывает w19..w26 обратно в CPU *c после возврата.
+// Обычный C-мок меняет поля c->esp в памяти и сохраняет старые w19..w26, поэтому нужен переходник.
+#define DEFINE_PIN_MOCK(pin_fn, body_fn)                                                                              \
+    extern void pin_fn(CPU *c);                                                                                       \
+    __asm__(".text\n"                                                                                                 \
+            ".global " #pin_fn "\n"                                                                                   \
+            ".type " #pin_fn ", %function\n"                                                                          \
+            ".p2align 2\n"                                                                                            \
+            #pin_fn ":\n"                                                                                             \
+            "    stp x29, x30, [sp, #-32]!\n"                                                                         \
+            "    mov x29, sp\n"                                                                                       \
+            "    str x0, [sp, #16]\n"                                                                                 \
+            "    stp w19, w20, [x0]\n"                                                                                \
+            "    stp w21, w22, [x0, #8]\n"                                                                            \
+            "    stp w23, w24, [x0, #16]\n"                                                                           \
+            "    stp w25, w26, [x0, #24]\n"                                                                           \
+            "    bl " #body_fn "\n"                                                                                   \
+            "    ldr x0, [sp, #16]\n"                                                                                 \
+            "    ldp w19, w20, [x0]\n"                                                                                \
+            "    ldp w21, w22, [x0, #8]\n"                                                                            \
+            "    ldp w23, w24, [x0, #16]\n"                                                                           \
+            "    ldp w25, w26, [x0, #24]\n"                                                                           \
+            "    ldp x29, x30, [sp], #32\n"                                                                           \
+            "    ret\n"                                                                                               \
+            ".size " #pin_fn ", .-" #pin_fn "\n")
+#define PIN_MOCK_SYM(pin_fn, body_fn) pin_fn
+#else
+#define DEFINE_PIN_MOCK(pin_fn, body_fn) extern void body_fn(CPU *c)
+#define PIN_MOCK_SYM(pin_fn, body_fn) body_fn
+#endif
+
 static float g_got_x, g_got_y, g_got_xl, g_got_yl;
 static int g_draw_tile_calls;
 
-static void mock_draw_tile(CPU *c)
+void mock_draw_tile_body(CPU *c)
 {
     g_draw_tile_calls++;
     g_got_x = rdf32(g_mem, c->esp + 0x08u);
@@ -54,13 +87,14 @@ static void mock_draw_tile(CPU *c)
     g_got_yl = rdf32(g_mem, c->esp + 0x14u);
     c->esp += 0x4cu;  // thiscall: ret 0x48
 }
+DEFINE_PIN_MOCK(mock_draw_tile_pin, mock_draw_tile_body);
 
 static s32 g_mock_measure_xl = 40;
 static float g_mock_glyph_w = 16.0f;
 
 static void call_draw_tile(u32 canvas, float x, float y, float xl, float yl);
 
-static void mock_wrapped_print(CPU *c)
+void mock_wrapped_print_body(CPU *c)
 {
     u32 canvas = c->ecx;
     u32 style = rd32(g_mem, c->esp + 0x04u);
@@ -77,36 +111,41 @@ static void mock_wrapped_print(CPU *c)
     }
     c->esp += 0x24u;  // thiscall: ret 0x20
 }
+DEFINE_PIN_MOCK(mock_wrapped_print_pin, mock_wrapped_print_body);
 
 static int g_gui_draw_inside;
 static float g_gui_in_x, g_gui_in_xl;
 
-static void mock_master_post_render(CPU *c)
+void mock_master_post_render_body(CPU *c)
 {
     u32 canvas = rd32(g_mem, c->esp + 0x04u);
     if (g_gui_draw_inside)
         call_draw_tile(canvas, g_gui_in_x, 100.0f, g_gui_in_xl, 40.0f);
     c->esp += 0x08u;  // thiscall: ret 4
 }
+DEFINE_PIN_MOCK(mock_master_post_render_pin, mock_master_post_render_body);
 
 static int g_save_seq;
 static int g_save_orig_step;
 static int g_save_hook_step;
 
-static void mock_save_game(CPU *c)
+void mock_save_game_body(CPU *c)
 {
     g_save_orig_step = ++g_save_seq;
     c->esp += 0x08u;  // thiscall: ret 4
 }
+DEFINE_PIN_MOCK(mock_save_game_pin, mock_save_game_body);
 
 static void on_save_notify(void) { g_save_hook_step = ++g_save_seq; }
 
-void (*const ovr_orig_ovr_engine_canvas_draw_tile)(CPU *c) = mock_draw_tile;
-void (*const ovr_orig_ovr_engine_canvas_wrapped_print)(CPU *c) = mock_wrapped_print;
-void (*const ovr_orig_ovr_engine_master_post_render)(CPU *c) = mock_master_post_render;
-void (*const ovr_orig_ovr_engine_save_game)(CPU *c) = mock_save_game;
-void (*const ovr_orig_ovr_engine_camera_matrices)(CPU *c) = mock_save_game;
-void (*const ovr_orig_ovr_engine_flush)(CPU *c) = mock_save_game;
+void (*const ovr_orig_ovr_engine_canvas_draw_tile)(CPU *c) = PIN_MOCK_SYM(mock_draw_tile_pin, mock_draw_tile_body);
+void (*const ovr_orig_ovr_engine_canvas_wrapped_print)(CPU *c) =
+    PIN_MOCK_SYM(mock_wrapped_print_pin, mock_wrapped_print_body);
+void (*const ovr_orig_ovr_engine_master_post_render)(CPU *c) =
+    PIN_MOCK_SYM(mock_master_post_render_pin, mock_master_post_render_body);
+void (*const ovr_orig_ovr_engine_save_game)(CPU *c) = PIN_MOCK_SYM(mock_save_game_pin, mock_save_game_body);
+void (*const ovr_orig_ovr_engine_camera_matrices)(CPU *c) = PIN_MOCK_SYM(mock_save_game_pin, mock_save_game_body);
+void (*const ovr_orig_ovr_engine_flush)(CPU *c) = PIN_MOCK_SYM(mock_save_game_pin, mock_save_game_body);
 
 // ---------------------------------------------------------------- call helpers
 static u32 g_stack_top = 0x00040000u;
