@@ -1,0 +1,6 @@
+add_library(hp3_platform STATIC window.c)
+if(NINTENDO_SWITCH)
+  target_sources(hp3_platform PRIVATE switch/nxfps.c)
+endif()
+target_include_directories(hp3_platform PUBLIC ${PROJECT_SOURCE_DIR})
+target_link_libraries(hp3_platform PUBLIC hp3_sdl2 m)
